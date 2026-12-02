@@ -258,13 +258,14 @@ def del_srv(sid):
     return redirect("/dash")
 
 
-@app.route("/del_user/<em_target>")
-def del_user(em_target):
-    if session.get("dev") and em_target != session.get("email") and em_target in USERS:
+@app.route("/del_user", methods=["POST"])
+def del_user():
+    em_target = request.form.get("email", "").strip().lower()
+    if session.get("dev") and em_target and em_target != session.get("email") and em_target in USERS:
         del USERS[em_target]
-        for s in [x for x in SRVS if x["owner"] == em_target]:
+        for s in [x for x in SRVS if x.get("owner") == em_target]:
             stop_proc(s["id"])
-        SRVS[:] = [x for x in SRVS if x["owner"] != em_target]
+        SRVS[:] = [x for x in SRVS if x.get("owner") != em_target]
         save_db()
     return redirect("/admin")
 
@@ -339,7 +340,10 @@ def admin():
             save_db()
             return redirect("/dash")
     ulist = "".join([
-        f"<div style='padding:8px 0;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center'><span>{k} ({'開發者' if v['dev'] else '一般用戶'})</span>{f'<a href=/del_user/{k} class=\"btn b-red\" style=\"padding:3px 8px\">刪除帳號</a>' if k!=session['email'] else '<small style=color:#38bdf8>目前登入</small>'}</div>"
+        f"<div style='padding:8px 0;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center'>"
+        f"<span>{k} ({'開發者' if v['dev'] else '一般用戶'})</span>"
+        f"{('<form method=\"POST\" action=\"/del_user\" style=\"margin:0\" onsubmit=\"return confirm(\\'確定要永久刪除 ' + k + ' 及其所有伺服器嗎？\\')\"><input type=\"hidden\" name=\"email\" value=\"' + k + '\"><button type=\"submit\" class=\"btn b-red\" style=\"padding:3px 8px\">刪除帳號</button></form>') if k!=session['email'] else '<small style=color:#38bdf8>目前登入</small>'}"
+        f"</div>"
         for k, v in USERS.items()
     ])
     return render_template_string(
@@ -384,19 +388,6 @@ def dl(sid, fn):
     if not clean_fn:
         return redirect(f"/srv/{sid}/files")
     return send_from_directory(f"containers/srv_{sid}", clean_fn, as_attachment=True)
-
-
-@app.route("/del/<sid>/<fn>")
-def delf(sid, fn):
-    s = next((x for x in SRVS if x["id"] == sid), None)
-    if not can_access_srv(s):
-        return redirect("/")
-    clean_fn = safe_name(fn)
-    if clean_fn:
-        fp = f"containers/srv_{sid}/{clean_fn}"
-        if os.path.exists(fp):
-            os.remove(fp)
-    return redirect(f"/srv/{sid}/files")
 
 
 @app.route("/del/<sid>/<fn>")
