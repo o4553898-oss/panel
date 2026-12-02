@@ -256,8 +256,6 @@ def del_srv(sid):
         SRVS[:] = [x for x in SRVS if x["id"] != sid]
         save_db()
     return redirect("/dash")
-
-
 @app.route("/del_user", methods=["POST"])
 def del_user():
     em_target = request.form.get("email", "").strip().lower()
@@ -339,13 +337,24 @@ def admin():
             })
             save_db()
             return redirect("/dash")
-    ulist = "".join([
-        f"<div style='padding:8px 0;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center'>"
-        f"<span>{k} ({'開發者' if v['dev'] else '一般用戶'})</span>"
-        f"{('<form method=\"POST\" action=\"/del_user\" style=\"margin:0\" onsubmit=\"return confirm(\\'確定要永久刪除 ' + k + ' 及其所有伺服器嗎？\\')\"><input type=\"hidden\" name=\"email\" value=\"' + k + '\"><button type=\"submit\" class=\"btn b-red\" style=\"padding:3px 8px\">刪除帳號</button></form>') if k!=session['email'] else '<small style=color:#38bdf8>目前登入</small>'}"
-        f"</div>"
-        for k, v in USERS.items()
-    ])
+    ulist_items = []
+    for k, v in USERS.items():
+        role = "開發者" if v["dev"] else "一般用戶"
+        if k != session["email"]:
+            btn = (
+                '<form method="POST" action="/del_user" style="margin:0" '
+                'onsubmit="return confirm(\'確定要永久刪除 ' + k + ' 及其所有伺服器嗎？\')">'
+                '<input type="hidden" name="email" value="' + k + '">'
+                '<button type="submit" class="btn b-red" style="padding:3px 8px">刪除帳號</button>'
+                '</form>'
+            )
+        else:
+            btn = '<small style="color:#38bdf8">目前登入</small>'
+        ulist_items.append(
+            '<div style="padding:8px 0;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center">'
+            '<span>' + k + ' (' + role + ')</span>' + btn + '</div>'
+        )
+    ulist = "".join(ulist_items)
     return render_template_string(
         UI,
         body=f'<div class="wrap">{msg}<div class="grid"><div class="card"><h3 style="margin-top:0">➕ 建立伺服器</h3><form method="POST"><input type="hidden" name="act" value="srv"><input class="inp" name="n" placeholder="名稱(留空自動編號)"><input class="inp" type="email" name="owner" value="{session["email"]}" required><input class="inp" type="number" name="cpu" value="100" required><input class="inp" type="number" name="ram" value="512" required><input class="inp" type="number" name="disk" value="2048" required><button class="btn b-green">建立</button></form></div><div class="card"><h3 style="margin-top:0">✉️ 寄送 Email 邀請</h3><form method="POST"><input type="hidden" name="act" value="inv"><input class="inp" type="email" name="em" placeholder="對方電子郵件" required><label><input type="checkbox" name="is_dev"> 開發者權限</label><br><br><button class="btn b-blue">發送真實信件</button></form><hr style="border-color:#334155;margin:16px 0"><b>👥 已註冊帳號管理</b>{ulist}</div></div></div>'
