@@ -1,47 +1,119 @@
-import os, json, uuid, subprocess, urllib.request
-from flask import Flask, request, session, redirect, render_template_string, send_from_directory
+import os
+import json
+import uuid
+import socket
+import subprocess
+import urllib.request
+import urllib.error
 from datetime import datetime
+from flask import Flask, request, session, redirect, render_template_string, send_from_directory
 
 app = Flask(__name__)
-app.secret_key = "ptero_2026_final"
+app.secret_key = os.environ.get("SECRET_KEY", "ptero_2026_final")
 os.makedirs("containers", exist_ok=True)
 DB_FILE = "db.json"
+
+DEFAULT_ADMIN = {"ratedyt67@gmail.com": {"pwd": "2026888", "dev": True}}
+
 
 def load_db():
     if os.path.exists(DB_FILE):
         try:
-            d = json.load(open(DB_FILE))
-            return d.get("users", {"ratedyt67@gmail.com": {"pwd": "2026888", "dev": True}}), d.get("srvs", [])
-        except:
+            with open(DB_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return d.get("users", dict(DEFAULT_ADMIN)), d.get("srvs", [])
+        except Exception:
             pass
-    return {"ratedyt67@gmail.com": {"pwd": "2026888", "dev": True}}, []
+    return dict(DEFAULT_ADMIN), []
+
+
 def save_db():
-    json.dump({"users": USERS, "srvs": SRVS}, open(DB_FILE, "w"), ensure_ascii=False, indent=2)
+    with open(DB_FILE, "w", encoding="utf-8") as f:
+        json.dump({"users": USERS, "srvs": SRVS}, f, ensure_ascii=False, indent=2)
+
 
 USERS, SRVS = load_db()
-INVITES, PROCS = {}, {}
+INVITES, PROCS, LOG_FILES = {}, {}, {}
+
+
+def safe_name(name):
+    if not name:
+        return ""
+    cleaned = os.path.basename(name.replace("\\", "/")).strip()
+    if cleaned in ("", ".", "..", "console.log"):
+        return ""
+    return cleaned
+
+
+def get_base_url():
+    proto = request.headers.get("X-Forwarded-Proto", request.scheme or "http").split(",")[0].strip()
+    if proto not in ("http", "https"):
+        proto = "https" if "onrender.com" in request.host else "http"
+    return f"{proto}://{request.host}"
+
 
 def send_invite_email(to_email, link):
     api_key = os.environ.get("RESEND_API_KEY", "").strip()
     sender = os.environ.get("SENDER_EMAIL", "onboarding@resend.dev").strip()
     if not api_key:
         raise Exception("尚未在 Render 設定 RESEND_API_KEY")
-    
-    url = "https://resend.com"
+
+    url = "https://api.resend.com/emails"
     payload = json.dumps({
         "from": f"Pterodactyl Panel <{sender}>",
         "to": [to_email],
         "subject": "Pterodactyl 帳號啟用邀請",
         "text": f"您好，開發者已邀請您加入託管面板，請點擊下方網址設定您的登入密碼：\n{link}"
     }).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, headers={
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "User-Agent": "Pterodactyl-Panel/1.0"
-    })
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        if resp.status not in (200, 201):
-            raise Exception(f"API 狀態碼錯誤: {resp.status}")
+
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "Pterodactyl-Panel/1.0"
+        },
+        method="POST"
+    )
+
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def ipv4_only(*args, **kwargs):
+        res = orig_getaddrinfo(*args, **kwargs)
+        v4 = [r for r in res if r[0] == socket.AF_INET]
+        return v4 if v4 else res
+
+    socket.getaddrinfo = ipv4_only
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status not in (200, 201):
+                raise Exception(f"API 狀態碼錯誤: {resp.status}")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        raise Exception(f"Resend API 錯誤 ({e.code}): {body}")
+    finally:
+        socket.getaddrinfo = orig_getaddrinfo
+
+
+def stop_proc(sid):
+    proc = PROCS.pop(sid, None)
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    lf = LOG_FILES.pop(sid, None)
+    if lf and not lf.closed:
+        lf.close()
+
+
+def can_access_srv(srv):
+    if not session.get("email") or not srv:
+        return False
+    return bool(session.get("dev")) or srv.get("owner") == session.get("email")
+
 
 UI = """<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>
 *{box-sizing:border-box;font-family:sans-serif}body{background:#0f172a;color:#f1f5f9;margin:0;font-size:14px}
@@ -73,36 +145,55 @@ UI = """<!DOCTYPE html><html><head><meta name="viewport" content="width=device-w
 <div style="display:flex;align-items:center;gap:14px">{% if session.get('dev') %}<a href="/admin" style="color:#38bdf8;font-size:13px;font-weight:600;text-decoration:none">⚙️ 管理員後台</a>{% endif %}
 {% if session.get('email') %}<a href="/out" style="color:#94a3b8;font-size:13px;text-decoration:none">登出</a>{% endif %}</div></div>
 {{ body|safe }}</body></html>"""
+
+
 @app.route("/", methods=["GET", "POST"])
 def idx():
-    if session.get("email"): return redirect("/dash")
+    if session.get("email"):
+        return redirect("/dash")
     err = ""
     if request.method == "POST":
-        em, pw = request.form.get("email","").strip().lower(), request.form.get("pwd","").strip()
+        em = request.form.get("email", "").strip().lower()
+        pw = request.form.get("pwd", "").strip()
         if em in USERS and USERS[em]["pwd"] == pw:
             session["email"], session["dev"] = em, USERS[em]["dev"]
             return redirect("/dash")
         err = "電子郵件或密碼錯誤"
-    return render_template_string(UI, body=f'<div class="wrap" style="max-width:380px;margin-top:50px"><div class="card"><h3 style="margin-top:0">Login to Continue</h3><p style="color:#ef4444;font-size:12px">{err}</p><form method="POST"><input class="inp" type="email" name="email" placeholder="Email Address" required><input class="inp" type="password" name="pwd" placeholder="Password" required><button class="btn b-blue" style="width:100%">LOGIN</button></form></div></div>')
+    return render_template_string(
+        UI,
+        body=f'<div class="wrap" style="max-width:380px;margin-top:50px"><div class="card"><h3 style="margin-top:0">Login to Continue</h3><p style="color:#ef4444;font-size:12px">{err}</p><form method="POST"><input class="inp" type="email" name="email" placeholder="Email Address" required><input class="inp" type="password" name="pwd" placeholder="Password" required><button class="btn b-blue" style="width:100%">LOGIN</button></form></div></div>'
+    )
+
 
 @app.route("/out")
 def out():
     session.clear()
     return redirect("/")
 
+
 @app.route("/setup/<tk>", methods=["GET", "POST"])
 def setup(tk):
     inv = INVITES.get(tk)
-    if not inv: return render_template_string(UI, body='<div class="wrap"><div class="card" style="color:#ef4444">❌ 邀請連結無效或已過期</div></div>')
+    if not inv:
+        return render_template_string(UI, body='<div class="wrap"><div class="card" style="color:#ef4444">❌ 邀請連結無效或已過期</div></div>')
     if request.method == "POST":
-        USERS[inv["email"]] = {"pwd": request.form["pwd"].strip(), "dev": inv["dev"]}
-        del INVITES[tk]; save_db()
-        session["email"], session["dev"] = inv["email"], inv["dev"]
-        return redirect("/dash")
-    return render_template_string(UI, body=f'<div class="wrap" style="max-width:400px;margin-top:40px"><div class="card"><h3>✉️ 設定您的登入密碼</h3><p style="font-size:13px;color:#94a3b8">受邀信箱：<b>{inv["email"]}</b></p><form method="POST"><input class="inp" type="password" name="pwd" placeholder="請輸入新密碼" required><button class="btn b-green" style="width:100%">確認啟用並登入</button></form></div></div>')
+        pwd = request.form.get("pwd", "").strip()
+        if pwd:
+            USERS[inv["email"]] = {"pwd": pwd, "dev": inv["dev"]}
+            del INVITES[tk]
+            save_db()
+            session["email"], session["dev"] = inv["email"], inv["dev"]
+            return redirect("/dash")
+    return render_template_string(
+        UI,
+        body=f'<div class="wrap" style="max-width:400px;margin-top:40px"><div class="card"><h3>✉️ 設定您的登入密碼</h3><p style="font-size:13px;color:#94a3b8">受邀信箱：<b>{inv["email"]}</b></p><form method="POST"><input class="inp" type="password" name="pwd" placeholder="請輸入新密碼" required><button class="btn b-green" style="width:100%">確認啟用並登入</button></form></div></div>'
+    )
+
+
 @app.route("/dash")
 def dash():
-    if not session.get("email"): return redirect("/")
+    if not session.get("email"):
+        return redirect("/")
     is_dev = session.get("dev")
     lst = SRVS if is_dev else [s for s in SRVS if s["owner"] == session["email"]]
     rows = ""
@@ -119,71 +210,115 @@ def dash():
             rows += f'<div class="card" style="display:flex;justify-content:space-between;align-items:center;border-left:4px solid {"#10b981" if run else "#3b82f6"}"><a href="/srv/{s["id"]}/console" style="text-decoration:none;color:inherit;flex:1"><b>{s["name"]}</b><br><small style="color:#94a3b8">{s["owner"]} • CPU {s["cpu"]}% • RAM {s["ram"]}M • Disk {s["disk"]}M</small></a><div style="display:flex;gap:6px;align-items:center"><span style="font-size:11px;padding:4px 8px;border-radius:12px;background:{"#064e3b" if run else "#1e293b"}">{"Online" if run else "Offline"}</span>{dev_acts}</div></div>'
     can_req = is_dev or len(lst) < 1
     req_btn = '<a href="/req_srv" class="btn b-blue">+ 申請建立專案</a>' if can_req else '<span style="font-size:12px;color:#94a3b8">已達上限 (每人限 1 個專案)</span>'
-    return render_template_string(UI, body=f'<div class="wrap"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px"><h3 style="margin:0">{"所有伺服器專案 (開發者全域)" if is_dev else "我的伺服器"}</h3>{req_btn}</div>{rows or "<div class=card style=color:#94a3b8;text-align:center>尚無專案</div>"}</div>')
+    return render_template_string(
+        UI,
+        body=f'<div class="wrap"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px"><h3 style="margin:0">{"所有伺服器專案 (開發者全域)" if is_dev else "我的伺服器"}</h3>{req_btn}</div>{rows or "<div class=card style=color:#94a3b8;text-align:center>尚無專案</div>"}</div>'
+    )
+
+
 @app.route("/approve/<sid>")
 def approve(sid):
     if session.get("dev"):
         s = next((x for x in SRVS if x["id"] == sid), None)
-        if s: s["ok"] = True; save_db()
+        if s:
+            s["ok"] = True
+            save_db()
     return redirect("/dash")
+
 
 @app.route("/ban/<sid>", methods=["GET", "POST"])
 def ban_srv(sid):
-    if not session.get("dev"): return redirect("/dash")
+    if not session.get("dev"):
+        return redirect("/dash")
     s = next((x for x in SRVS if x["id"] == sid), None)
-    if not s: return redirect("/dash")
+    if not s:
+        return redirect("/dash")
     if request.method == "POST":
         rsn = request.form.get("reason", "").strip()
         if rsn:
-            if sid in PROCS and PROCS[sid].poll() is None: PROCS[sid].terminate()
-            s["ban"] = rsn; save_db()
+            stop_proc(sid)
+            s["ban"] = rsn
+            save_db()
             return redirect("/dash")
-    return render_template_string(UI, body=f'<div class="wrap" style="max-width:440px"><div class="card"><h3 style="margin-top:0;color:#ef4444">🚫 停權專案：{s["name"]}</h3><form method="POST"><label style="font-size:12px;color:#94a3b8">停權原因 (必填)</label><input class="inp" name="reason" placeholder="請輸入違規或停權原因..." required><button class="btn b-red">確認停權並強制停止</button> <a href="/dash" class="btn b-gray">取消</a></form></div></div>')
+    return render_template_string(
+        UI,
+        body=f'<div class="wrap" style="max-width:440px"><div class="card"><h3 style="margin-top:0;color:#ef4444">🚫 停權專案：{s["name"]}</h3><form method="POST"><label style="font-size:12px;color:#94a3b8">停權原因 (必填)</label><input class="inp" name="reason" placeholder="請輸入違規或停權原因..." required><button class="btn b-red">確認停權並強制停止</button> <a href="/dash" class="btn b-gray">取消</a></form></div></div>'
+    )
+
+
 @app.route("/unban/<sid>")
 def unban_srv(sid):
     if session.get("dev"):
         s = next((x for x in SRVS if x["id"] == sid), None)
-        if s: s.pop("ban", None); save_db()
+        if s:
+            s.pop("ban", None)
+            save_db()
     return redirect("/dash")
+
 
 @app.route("/del_srv/<sid>")
 def del_srv(sid):
     if session.get("dev"):
-        if sid in PROCS and PROCS[sid].poll() is None: PROCS[sid].terminate()
-        SRVS[:] = [x for x in SRVS if x["id"] != sid]; save_db()
+        stop_proc(sid)
+        SRVS[:] = [x for x in SRVS if x["id"] != sid]
+        save_db()
     return redirect("/dash")
+
 
 @app.route("/del_user/<em_target>")
 def del_user(em_target):
     if session.get("dev") and em_target != session.get("email") and em_target in USERS:
         del USERS[em_target]
         for s in [x for x in SRVS if x["owner"] == em_target]:
-            if s["id"] in PROCS and PROCS[s["id"]].poll() is None: PROCS[s["id"]].terminate()
-        SRVS[:] = [x for x in SRVS if x["owner"] != em_target]; save_db()
+            stop_proc(s["id"])
+        SRVS[:] = [x for x in SRVS if x["owner"] != em_target]
+        save_db()
     return redirect("/admin")
+
+
 @app.route("/req_srv", methods=["GET", "POST"])
 def req_srv():
-    if not session.get("email"): return redirect("/")
-    if not session.get("dev") and len([s for s in SRVS if s["owner"] == session["email"]]) >= 1: return redirect("/dash")
+    if not session.get("email"):
+        return redirect("/")
+    if not session.get("dev") and len([s for s in SRVS if s["owner"] == session["email"]]) >= 1:
+        return redirect("/dash")
     if request.method == "POST":
         sid = str(int(datetime.now().timestamp()))
         p = f"containers/srv_{sid}"
         os.makedirs(p, exist_ok=True)
-        with open(f"{p}/app.py", "w") as f: f.write('print("Bot server started!")\n')
-        SRVS.append({"id": sid, "owner": session["email"], "name": request.form.get("n") or f"Server #{len(SRVS)+1}", "cpu": request.form["cpu"], "ram": request.form["ram"], "disk": request.form["disk"], "port": str(25565+len(SRVS)+1), "startup": "python -u app.py", "ok": bool(session.get("dev")), "logs": "[Daemon]: Provisioning container...\n"})
+        with open(f"{p}/app.py", "w", encoding="utf-8") as f:
+            f.write('print("Bot server started!")\n')
+        SRVS.append({
+            "id": sid,
+            "owner": session["email"],
+            "name": request.form.get("n", "").strip() or f"Server #{len(SRVS)+1}",
+            "cpu": request.form["cpu"],
+            "ram": request.form["ram"],
+            "disk": request.form["disk"],
+            "port": str(25565 + len(SRVS) + 1),
+            "startup": "python -u app.py",
+            "ok": bool(session.get("dev")),
+            "logs": "[Daemon]: Provisioning container...\n"
+        })
         save_db()
         return redirect("/dash")
-    return render_template_string(UI, body='<div class="wrap" style="max-width:460px"><div class="card"><h3 style="margin-top:0">➕ 申請建立新專案 (每人限 1 個)</h3><form method="POST"><input class="inp" name="n" placeholder="專案名稱 (留空自動編號)"><input class="inp" type="number" name="cpu" value="100" placeholder="CPU (%)" required><input class="inp" type="number" name="ram" value="512" placeholder="記憶體 (MiB)" required><input class="inp" type="number" name="disk" value="2048" placeholder="硬碟 (MiB)" required><button class="btn b-green">送出申請</button> <a href="/dash" class="btn b-gray">取消</a></form></div></div>')
+    return render_template_string(
+        UI,
+        body='<div class="wrap" style="max-width:460px"><div class="card"><h3 style="margin-top:0">➕ 申請建立新專案 (每人限 1 個)</h3><form method="POST"><input class="inp" name="n" placeholder="專案名稱 (留空自動編號)"><input class="inp" type="number" name="cpu" value="100" placeholder="CPU (%)" required><input class="inp" type="number" name="ram" value="512" placeholder="記憶體 (MiB)" required><input class="inp" type="number" name="disk" value="2048" placeholder="硬碟 (MiB)" required><button class="btn b-green">送出申請</button> <a href="/dash" class="btn b-gray">取消</a></form></div></div>'
+    )
+
+
 @app.route("/admin", methods=["GET", "POST"])
 def admin():
-    if not session.get("dev"): return redirect("/dash")
+    if not session.get("dev"):
+        return redirect("/dash")
     msg = ""
     if request.method == "POST":
         if request.form.get("act") == "inv":
             em = request.form["em"].strip().lower()
             tk = uuid.uuid4().hex[:8]
             INVITES[tk] = {"email": em, "dev": bool(request.form.get("is_dev"))}
-            link = f"http://{request.host}/setup/{tk}"
+            link = f"{get_base_url()}/setup/{tk}"
             copy_btn = f'<button type="button" class="btn b-gray" style="padding:4px 8px;margin-left:8px" onclick="navigator.clipboard.writeText(\'{link}\');this.innerText=\'已複製!\'">複製連結</button>'
             try:
                 send_invite_email(em, link)
@@ -194,82 +329,65 @@ def admin():
             sid = str(int(datetime.now().timestamp()))
             p = f"containers/srv_{sid}"
             os.makedirs(p, exist_ok=True)
-            with open(f"{p}/app.py", "w") as f: f.write('print("Bot server started!")\n')
-            SRVS.append({"id": sid, "owner": request.form["owner"].strip().lower(), "name": request.form.get("n") or f"Server #{len(SRVS)+1}", "cpu": request.form["cpu"], "ram": request.form["ram"], "disk": request.form["disk"], "port": str(25565+len(SRVS)+1), "startup": "python -u app.py", "ok": True, "logs": "[Daemon]: Ready.\n"})
+            with open(f"{p}/app.py", "w", encoding="utf-8") as f:
+                f.write('print("Bot server started!")\n')
+            SRVS.append({
+                "id": sid,
+                "owner": request.form["owner"].strip().lower(),
+                "name": request.form.get("n", "").strip() or f"Server #{len(SRVS)+1}",
+                "cpu": request.form["cpu"],
+                "ram": request.form["ram"],
+                "disk": request.form["disk"],
+                "port": str(25565 + len(SRVS) + 1),
+                "startup": "python -u app.py",
+                "ok": True,
+                "logs": "[Daemon]: Ready.\n"
+            })
             save_db()
             return redirect("/dash")
-    ulist = "".join([f"<div style='padding:8px 0;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center'><span>{k} ({'開發者' if v['dev'] else '一般用戶'})</span>{f'<a href=/del_user/{k} class=\"btn b-red\" style=\"padding:3px 8px\">刪除帳號</a>' if k!=session['email'] else '<small style=color:#38bdf8>目前登入</small>'}</div>" for k, v in USERS.items()])
-    return render_template_string(UI, body=f'<div class="wrap">{msg}<div class="grid"><div class="card"><h3 style="margin-top:0">➕ 建立伺服器</h3><form method="POST"><input type="hidden" name="act" value="srv"><input class="inp" name="n" placeholder="名稱(留空自動編號)"><input class="inp" type="email" name="owner" value="{session["email"]}" required><input class="inp" type="number" name="cpu" value="100" required><input class="inp" type="number" name="ram" value="512" required><input class="inp" type="number" name="disk" value="2048" required><button class="btn b-green">建立</button></form></div><div class="card"><h3 style="margin-top:0">✉️ 寄送 Email 邀請</h3><form method="POST"><input type="hidden" name="act" value="inv"><input class="inp" type="email" name="em" placeholder="對方電子郵件" required><label><input type="checkbox" name="is_dev"> 開發者權限</label><br><br><button class="btn b-blue">發送真實信件</button></form><hr style="border-color:#334155;margin:16px 0"><b>👥 已註冊帳號管理</b>{ulist}</div></div></div>')
+    ulist = "".join([
+        f"<div style='padding:8px 0;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center'><span>{k} ({'開發者' if v['dev'] else '一般用戶'})</span>{f'<a href=/del_user/{k} class=\"btn b-red\" style=\"padding:3px 8px\">刪除帳號</a>' if k!=session['email'] else '<small style=color:#38bdf8>目前登入</small>'}</div>"
+        for k, v in USERS.items()
+    ])
+    return render_template_string(
+        UI,
+        body=f'<div class="wrap">{msg}<div class="grid"><div class="card"><h3 style="margin-top:0">➕ 建立伺服器</h3><form method="POST"><input type="hidden" name="act" value="srv"><input class="inp" name="n" placeholder="名稱(留空自動編號)"><input class="inp" type="email" name="owner" value="{session["email"]}" required><input class="inp" type="number" name="cpu" value="100" required><input class="inp" type="number" name="ram" value="512" required><input class="inp" type="number" name="disk" value="2048" required><button class="btn b-green">建立</button></form></div><div class="card"><h3 style="margin-top:0">✉️ 寄送 Email 邀請</h3><form method="POST"><input type="hidden" name="act" value="inv"><input class="inp" type="email" name="em" placeholder="對方電子郵件" required><label><input type="checkbox" name="is_dev"> 開發者權限</label><br><br><button class="btn b-blue">發送真實信件</button></form><hr style="border-color:#334155;margin:16px 0"><b>👥 已註冊帳號管理</b>{ulist}</div></div></div>'
+    )
+
 
 @app.route("/act/<sid>/<op>")
 def act(sid, op):
     s = next((x for x in SRVS if x["id"] == sid), None)
-    if not s or not s.get("ok") or s.get("ban"): return redirect("/dash")
+    if not can_access_srv(s) or not s.get("ok") or s.get("ban"):
+        return redirect("/dash")
     p = f"containers/srv_{sid}"
+    os.makedirs(p, exist_ok=True)
     if op in ("stop", "restart") and sid in PROCS and PROCS[sid].poll() is None:
-        PROCS[sid].terminate()
+        stop_proc(sid)
         s["logs"] += "[Daemon]: Server stopped.\n"
+        save_db()
     if op in ("start", "restart"):
         if sid not in PROCS or PROCS[sid].poll() is not None:
-            lf = open(f"{p}/console.log", "w")
-            PROCS[sid] = subprocess.Popen(s["startup"], shell=True, cwd=p, stdout=lf, stderr=subprocess.STDOUT)
+            lf = open(f"{p}/console.log", "w", encoding="utf-8")
+            LOG_FILES[sid] = lf
+            PROCS[sid] = subprocess.Popen(
+                s["startup"],
+                shell=True,
+                cwd=p,
+                stdout=lf,
+                stderr=subprocess.STDOUT
+            )
             s["logs"] += "[Daemon]: Server marked as running...\n"
+            save_db()
     return redirect(f"/srv/{sid}/console")
+
+
 @app.route("/dl/<sid>/<fn>")
 def dl(sid, fn):
-    if not session.get("email"): return redirect("/")
-    return send_from_directory(f"containers/srv_{sid}", fn, as_attachment=True)
-
-@app.route("/del/<sid>/<fn>")
-def delf(sid, fn):
-    if not session.get("email"): return redirect("/")
-    fp = f"containers/srv_{sid}/{fn}"
-    if os.path.exists(fp): os.remove(fp)
-    return redirect(f"/srv/{sid}/files")
-
-@app.route("/srv/<sid>/<tab>", methods=["GET", "POST"])
-def srv(sid, tab):
     s = next((x for x in SRVS if x["id"] == sid), None)
-    if not s or not s.get("ok") or s.get("ban"): return redirect("/dash")
-    p = f"containers/srv_{sid}"
-    run = sid in PROCS and PROCS[sid].poll() is None
-    if tab == "console" and request.method == "POST" and request.form.get("cmd"):
-        c = request.form["cmd"]
-        s["logs"] += f"container@pterodactyl~ {c}\n[Daemon]: Executed '{c}'\n"
-        return redirect(f"/srv/{sid}/console")
-    if tab == "files" and request.method == "POST":
-        if "upfile" in request.files and request.files["upfile"].filename:
-            f = request.files["upfile"]; f.save(f"{p}/{f.filename}")
-        elif request.form.get("newfile"):
-            open(f"{p}/{request.form['newfile'].strip()}", "w").close()
-        elif request.form.get("fname"):
-            with open(f"{p}/{request.form['fname']}", "w") as f: f.write(request.form.get("fcode",""))
+    if not can_access_srv(s):
+        return redirect("/")
+    clean_fn = safe_name(fn)
+    if not clean_fn:
         return redirect(f"/srv/{sid}/files")
-    if tab == "startup" and request.method == "POST":
-        s["startup"] = request.form.get("startup", "python -u app.py"); save_db()
-    nav = "".join([f'<a href="/srv/{sid}/{k}" class="{"act" if tab==k else ""}">{v}</a>' for k,v in [("console","Console"),("files","Files"),("net","Network"),("startup","Startup")]])
-    if tab == "console":
-        rlog = open(f"{p}/console.log").read() if os.path.exists(f"{p}/console.log") else ""
-        main = f'''<div class="grid"><div><div style="margin-bottom:10px;display:flex;gap:8px"><a href="/act/{sid}/start" class="btn b-green">▶ Start</a><a href="/act/{sid}/restart" class="btn b-yel">↻ Restart</a><a href="/act/{sid}/stop" class="btn b-red">⏹ Stop</a></div>
-        <div class="term-box"><div class="term-top"><span class="dot" style="background:#ef4444"></span><span class="dot" style="background:#f59e0b"></span><span class="dot" style="background:#10b981"></span><small style="color:#64748b;margin-left:6px;font-family:monospace">container@pterodactyl~</small></div>
-        <div class="term">{s["logs"]}{rlog}</div><form method="POST" class="cmd"><span style="color:#38bdf8;font-family:monospace">$</span><input name="cmd" placeholder="Type a command..."><button class="btn b-blue" style="border-radius:0">Send</button></form></div></div><div>
-        <div class="stat"><div class="stat-hd"><span>Address</span></div><b>{request.host}</b></div>
-        <div class="stat"><div class="stat-hd"><span>Status</span></div><b>{"🟢 Online" if run else "🔴 Offline"}</b></div>
-        <div class="stat"><div class="stat-hd"><span>CPU Load</span><span>{"3.2%" if run else "0%"} / {s["cpu"]}%</span></div><div class="bar"><i style="width:{"15%" if run else "0%"}"></i></div></div>
-        <div class="stat"><div class="stat-hd"><span>Memory</span><span>{"68M" if run else "0M"} / {s["ram"]}M</span></div><div class="bar"><i style="width:{"25%" if run else "0%"}"></i></div></div>
-        <div class="stat"><div class="stat-hd"><span>Disk Space</span><span>14M / {s["disk"]}M</span></div><div class="bar"><i style="width:8%"></i></div></div></div></div>'''
-    elif tab == "files":
-        ef = request.args.get("edit")
-        if ef and os.path.exists(f"{p}/{ef}"):
-            main = f'<div class="card"><b>Editing: {ef}</b><form method="POST"><input type="hidden" name="fname" value="{ef}"><textarea class="inp" style="height:240px;font-family:monospace" name="fcode">{open(f"{p}/{ef}").read()}</textarea><button class="btn b-green">Save File</button> <a href="/srv/{sid}/files" class="btn b-gray">Back</a></form></div>'
-        else:
-            fl = "".join([f'<div class="frow"><div style="display:flex;align-items:center;gap:10px"><a href="/srv/{sid}/files?edit={f}" style="color:#38bdf8;text-decoration:none;font-weight:500">📄 {f}</a></div><div style="display:flex;gap:8px;align-items:center"><small style="color:#64748b">{os.path.getsize(p+"/"+f)} B</small><a href="/dl/{sid}/{f}" class="btn b-gray" style="padding:4px 8px">下載</a><a href="/del/{sid}/{f}" class="btn b-red" style="padding:4px 8px">刪除</a></div></div>' for f in os.listdir(p) if f!="console.log"])
-            main = f'<div class="card"><div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px"><form method="POST" style="display:flex;gap:6px"><input class="inp" style="margin:0;width:180px" name="newfile" placeholder="新檔案名稱 (如 bot.py)" required><button class="btn b-blue">新增檔案</button></form><form method="POST" enctype="multipart/form-data" style="display:flex;gap:6px"><input type="file" name="upfile" style="color:#94a3b8;font-size:12px" required><button class="btn b-green">上傳檔案</button></form></div>{fl or "<p style=color:#94a3b8>無檔案</p>"}</div>'
-    elif tab == "net":
-        main = f'<div class="card"><b>Allocated Port</b><p style="font-family:monospace;color:#38bdf8;font-size:16px">{request.host}:{s["port"]}</p></div>'
-    else:
-        main = f'<div class="card"><b>Startup Command</b><form method="POST"><input class="inp" name="startup" value="{s["startup"]}"><button class="btn b-green">儲存設定</button></form></div>'
-    return render_template_string(UI, body=f'<div class="sub">{nav}</div><div class="wrap"><h3 style="margin-top:0">{s["name"]}</h3>{main}</div>')
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
+    return send_from_direc
