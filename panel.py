@@ -2,9 +2,10 @@ import os
 import json
 import uuid
 import socket
+import smtplib
+import ssl
 import subprocess
-import urllib.request
-import urllib.error
+from email.message import EmailMessage
 from datetime import datetime
 from flask import Flask, request, session, redirect, render_template_string, send_from_directory
 
@@ -53,30 +54,21 @@ def get_base_url():
 
 
 def send_invite_email(to_email, link):
-    api_key = os.environ.get("RESEND_API_KEY", "").strip()
-    sender = os.environ.get("SENDER_EMAIL", "onboarding@resend.dev").strip()
-    if not api_key:
-        raise Exception("尚未在 Render 設定 RESEND_API_KEY")
+    smtp_user = os.environ.get("GMAIL_USER", "").strip()
+    smtp_app_password = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
 
-    url = "https://api.resend.com/emails"
-    payload = json.dumps({
-        "from": f"Pterodactyl Panel <{sender}>",
-        "to": [to_email],
-        "subject": "Pterodactyl 帳號啟用邀請",
-        "text": f"您好，開發者已邀請您加入託管面板，請點擊下方網址設定您的登入密碼：\n{link}"
-    }).encode("utf-8")
+    if not smtp_user or not smtp_app_password:
+        raise Exception("尚未在 Render 設定 GMAIL_USER 或 GMAIL_APP_PASSWORD")
 
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "Pterodactyl-Panel/1.0"
-        },
-        method="POST"
+    msg = EmailMessage()
+    msg["From"] = f"Pterodactyl Panel <{smtp_user}>"
+    msg["To"] = to_email
+    msg["Subject"] = "Pterodactyl 帳號啟用邀請"
+    msg.set_content(
+        f"您好，開發者已邀請您加入託管面板，請點擊下方網址設定您的登入密碼：\n{link}"
     )
 
+    context = ssl.create_default_context()
     orig_getaddrinfo = socket.getaddrinfo
 
     def ipv4_only(*args, **kwargs):
@@ -86,12 +78,13 @@ def send_invite_email(to_email, link):
 
     socket.getaddrinfo = ipv4_only
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            if resp.status not in (200, 201):
-                raise Exception(f"API 狀態碼錯誤: {resp.status}")
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        raise Exception(f"Resend API 錯誤 ({e.code}): {body}")
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15, context=context) as server:
+            server.login(smtp_user, smtp_app_password)
+            server.send_message(msg)
+    except smtplib.SMTPAuthenticationError:
+        raise Exception("Gmail 帳號或應用程式密碼驗證失敗，請確認已開啟兩步驟驗證並使用新的應用程式密碼")
+    except Exception as e:
+        raise Exception(f"Gmail SMTP 寄信失敗: {e}")
     finally:
         socket.getaddrinfo = orig_getaddrinfo
 
@@ -390,4 +383,114 @@ def dl(sid, fn):
     clean_fn = safe_name(fn)
     if not clean_fn:
         return redirect(f"/srv/{sid}/files")
-    return send_from_direc
+    return send_from_directory(f"containers/srv_{sid}", clean_fn, as_attachment=True)
+
+
+@app.route("/del/<sid>/<fn>")
+def delf(sid, fn):
+    s = next((x for x in SRVS if x["id"] == sid), None)
+    if not can_access_srv(s):
+        return redirect("/")
+    clean_fn = safe_name(fn)
+    if clean_fn:
+        fp = f"containers/srv_{sid}/{clean_fn}"
+        if os.path.exists(fp):
+            os.remove(fp)
+    return redirect(f"/srv/{sid}/files")
+
+
+@app.route("/del/<sid>/<fn>")
+def delf(sid, fn):
+    s = next((x for x in SRVS if x["id"] == sid), None)
+    if not can_access_srv(s):
+        return redirect("/")
+    clean_fn = safe_name(fn)
+    if clean_fn:
+        fp = f"containers/srv_{sid}/{clean_fn}"
+        if os.path.exists(fp):
+            os.remove(fp)
+    return redirect(f"/srv/{sid}/files")
+
+
+@app.route("/srv/<sid>/<tab>", methods=["GET", "POST"])
+def srv(sid, tab):
+    s = next((x for x in SRVS if x["id"] == sid), None)
+    if not can_access_srv(s) or not s.get("ok") or s.get("ban"):
+        return redirect("/dash")
+    p = f"containers/srv_{sid}"
+    os.makedirs(p, exist_ok=True)
+    run = sid in PROCS and PROCS[sid].poll() is None
+
+    if tab == "console" and request.method == "POST" and request.form.get("cmd"):
+        c = request.form["cmd"]
+        s["logs"] += f"container@pterodactyl~ {c}\n[Daemon]: Executed '{c}'\n"
+        save_db()
+        return redirect(f"/srv/{sid}/console")
+
+    if tab == "files" and request.method == "POST":
+        if "upfile" in request.files and request.files["upfile"].filename:
+            f = request.files["upfile"]
+            clean_up = safe_name(f.filename)
+            if clean_up:
+                f.save(f"{p}/{clean_up}")
+        elif request.form.get("newfile"):
+            clean_new = safe_name(request.form["newfile"])
+            if clean_new:
+                with open(f"{p}/{clean_new}", "w", encoding="utf-8"):
+                    pass
+        elif request.form.get("fname"):
+            clean_ed = safe_name(request.form["fname"])
+            if clean_ed:
+                with open(f"{p}/{clean_ed}", "w", encoding="utf-8") as f:
+                    f.write(request.form.get("fcode", ""))
+        return redirect(f"/srv/{sid}/files")
+
+    if tab == "startup" and request.method == "POST":
+        s["startup"] = request.form.get("startup", "python -u app.py").strip() or "python -u app.py"
+        save_db()
+        return redirect(f"/srv/{sid}/startup")
+
+    nav = "".join([
+        f'<a href="/srv/{sid}/{k}" class="{"act" if tab==k else ""}">{v}</a>'
+        for k, v in [("console", "Console"), ("files", "Files"), ("net", "Network"), ("startup", "Startup")]
+    ])
+
+    if tab == "console":
+        rlog = ""
+        if os.path.exists(f"{p}/console.log"):
+            with open(f"{p}/console.log", "r", encoding="utf-8", errors="replace") as f:
+                rlog = f.read()
+        main = f'''<div class="grid"><div><div style="margin-bottom:10px;display:flex;gap:8px"><a href="/act/{sid}/start" class="btn b-green">▶ Start</a><a href="/act/{sid}/restart" class="btn b-yel">↻ Restart</a><a href="/act/{sid}/stop" class="btn b-red">⏹ Stop</a></div>
+        <div class="term-box"><div class="term-top"><span class="dot" style="background:#ef4444"></span><span class="dot" style="background:#f59e0b"></span><span class="dot" style="background:#10b981"></span><small style="color:#64748b;margin-left:6px;font-family:monospace">container@pterodactyl~</small></div>
+        <div class="term">{s["logs"]}{rlog}</div><form method="POST" class="cmd"><span style="color:#38bdf8;font-family:monospace">$</span><input name="cmd" placeholder="Type a command..."><button class="btn b-blue" style="border-radius:0">Send</button></form></div></div><div>
+        <div class="stat"><div class="stat-hd"><span>Address</span></div><b>{request.host}</b></div>
+        <div class="stat"><div class="stat-hd"><span>Status</span></div><b>{"🟢 Online" if run else "🔴 Offline"}</b></div>
+        <div class="stat"><div class="stat-hd"><span>CPU Load</span><span>{"3.2%" if run else "0%"} / {s["cpu"]}%</span></div><div class="bar"><i style="width:{"15%" if run else "0%"}"></i></div></div>
+        <div class="stat"><div class="stat-hd"><span>Memory</span><span>{"68M" if run else "0M"} / {s["ram"]}M</span></div><div class="bar"><i style="width:{"25%" if run else "0%"}"></i></div></div>
+        <div class="stat"><div class="stat-hd"><span>Disk Space</span><span>14M / {s["disk"]}M</span></div><div class="bar"><i style="width:8%"></i></div></div></div></div>'''
+    elif tab == "files":
+        ef = safe_name(request.args.get("edit", ""))
+        if ef and os.path.exists(f"{p}/{ef}"):
+            with open(f"{p}/{ef}", "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+            main = f'<div class="card"><b>Editing: {ef}</b><form method="POST"><input type="hidden" name="fname" value="{ef}"><textarea class="inp" style="height:240px;font-family:monospace" name="fcode">{content}</textarea><button class="btn b-green">Save File</button> <a href="/srv/{sid}/files" class="btn b-gray">Back</a></form></div>'
+        else:
+            fl = "".join([
+                f'<div class="frow"><div style="display:flex;align-items:center;gap:10px"><a href="/srv/{sid}/files?edit={f}" style="color:#38bdf8;text-decoration:none;font-weight:500">📄 {f}</a></div><div style="display:flex;gap:8px;align-items:center"><small style="color:#64748b">{os.path.getsize(p+"/"+f)} B</small><a href="/dl/{sid}/{f}" class="btn b-gray" style="padding:4px 8px">下載</a><a href="/del/{sid}/{f}" class="btn b-red" style="padding:4px 8px">刪除</a></div></div>'
+                for f in os.listdir(p)
+                if f != "console.log" and os.path.isfile(f"{p}/{f}")
+            ])
+            main = f'<div class="card"><div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px"><form method="POST" style="display:flex;gap:6px"><input class="inp" style="margin:0;width:180px" name="newfile" placeholder="新檔案名稱 (如 bot.py)" required><button class="btn b-blue">新增檔案</button></form><form method="POST" enctype="multipart/form-data" style="display:flex;gap:6px"><input type="file" name="upfile" style="color:#94a3b8;font-size:12px" required><button class="btn b-green">上傳檔案</button></form></div>{fl or "<p style=color:#94a3b8>無檔案</p>"}</div>'
+    elif tab == "net":
+        main = f'<div class="card"><b>Allocated Port</b><p style="font-family:monospace;color:#38bdf8;font-size:16px">{request.host}:{s["port"]}</p></div>'
+    else:
+        main = f'<div class="card"><b>Startup Command</b><form method="POST"><input class="inp" name="startup" value="{s["startup"]}"><button class="btn b-green">儲存設定</button></form></div>'
+
+    return render_template_string(
+        UI,
+        body=f'<div class="sub">{nav}</div><div class="wrap"><h3 style="margin-top:0">{s["name"]}</h3>{main}</div>'
+    )
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
